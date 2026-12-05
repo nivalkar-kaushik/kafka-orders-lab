@@ -73,6 +73,35 @@ def test_skips_rest_of_batch_for_partition_revoked_by_rebalance():
     assert consumer.committed == [(P1, 9), (P0, 4)]
 
 
+class RecordingTracker:
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+
+    def started(self, record, order_id):
+        self.events.append(("started", record.offset, order_id))
+
+    def finished(self, record, order_id, committed):
+        self.events.append(("finished", record.offset, order_id, committed))
+
+
+def test_tracker_sees_start_and_finish_of_each_record():
+    consumer = FakeConsumer({P0})
+    tracker = RecordingTracker()
+
+    asyncio.run(process_batches(consumer, {P0: [record(P0, 5)]}, asyncio.Event(), tracker))
+
+    assert tracker.events == [("started", 5, "o-5"), ("finished", 5, "o-5", True)]
+
+
+def test_tracker_reports_rejected_commit():
+    consumer = FakeConsumer({P0}, commit_error=CommitFailedError("group rebalanced"))
+    tracker = RecordingTracker()
+
+    asyncio.run(process_batches(consumer, {P0: [record(P0, 5)]}, asyncio.Event(), tracker))
+
+    assert tracker.events[-1] == ("finished", 5, "o-5", False)
+
+
 def test_failed_commit_after_rebalance_does_not_crash():
     consumer = FakeConsumer({P0}, commit_error=CommitFailedError("group rebalanced"))
 

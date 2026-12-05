@@ -15,12 +15,9 @@ from app.slow_work import process_order
 log = logging.getLogger(__name__)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+def create_producer() -> AIOKafkaProducer:
     settings = get_settings()
-    # One producer per process. It keeps TCP connections to the broker open and
-    # batches records internally, so creating one per request would be wasteful.
-    producer = AIOKafkaProducer(
+    return AIOKafkaProducer(
         bootstrap_servers=settings.kafka_bootstrap_servers,
         # acks="all": the broker confirms only after every in-sync replica has the
         # record. With one broker that is the leader alone, but the setting matches
@@ -30,6 +27,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         key_serializer=lambda key: key.encode("utf-8"),
         value_serializer=lambda value: json.dumps(value).encode("utf-8"),
     )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # One producer per process. It keeps TCP connections to the broker open and
+    # batches records internally, so creating one per request would be wasteful.
+    producer = create_producer()
     await producer.start()
     app.state.producer = producer
     try:

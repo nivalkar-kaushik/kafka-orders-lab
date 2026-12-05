@@ -66,6 +66,14 @@ No new framework code. Add a README section with exact commands and what to obse
 - Replay demo: stop the consumers, reset a group's offsets to the beginning with `kafka-consumer-groups.sh --reset-offsets`, restart, and show the old messages are processed again.
 - Show how to inspect the topic and group with the CLI scripts inside the container (`kafka-topics.sh`, `kafka-consumer-groups.sh`, `kafka-console-consumer.sh`), including the per-partition LAG column.
 
+### Live dashboard (added before Stage 3)
+
+- `app/dashboard.py` serves `app/static/dashboard.html` (one HTML file, plain JS, polls `/api/state` every second; no frontend framework or build step).
+- Consumers started from the page are asyncio tasks in the dashboard process, each a real member of `DASHBOARD_GROUP_ID` (default `dashboard-processors`). They reuse `create_consumer` and `process_batches` from `app/consumer.py`.
+- Load comes from a server-side producer loop (0 to 200 orders/s, 20 synthetic customer ids), not through the HTTP API.
+- A lag monitor reads end offsets and the group's committed offsets once per second.
+- Local only: control endpoints have no auth, so the server stays on 127.0.0.1.
+
 ### Stage 3: load test with and without Kafka
 
 Goal: show the difference between inline processing and Kafka offloading with numbers.
@@ -98,11 +106,20 @@ What the results should show, and what the README must say honestly: API latency
 │   ├── schemas.py
 │   ├── slow_work.py
 │   ├── producer_api.py
-│   └── consumer.py
+│   ├── consumer.py
+│   ├── demo.py
+│   ├── dashboard.py
+│   └── static/
+│       └── dashboard.html
 ├── benchmarks/
 │   └── README.md
+├── docs/
+│   └── dashboard.png
 └── tests/
-    └── test_producer_api.py
+    ├── conftest.py
+    ├── test_producer_api.py
+    ├── test_consumer.py
+    └── test_dashboard.py
 ```
 
 ## Commands
@@ -112,6 +129,7 @@ docker compose up -d                       # start Kafka
 uv sync                                    # install pinned dependencies into .venv
 uv run uvicorn app.producer_api:app --reload   # producer API on :8000
 uv run python -m app.consumer              # consumer
+uv run uvicorn app.dashboard:app --port 8080   # live dashboard on :8080
 uv run pytest                              # tests, no broker needed
 uv run locust -f locustfile.py --host http://localhost:8000                                  # load test with web UI
 uv run locust -f locustfile.py --headless -u 50 -r 10 -t 60s --host http://localhost:8000    # headless run

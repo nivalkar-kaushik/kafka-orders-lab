@@ -350,6 +350,47 @@ What to observe:
 - `--from-beginning` reads all partitions, but the output is ordered only within a partition, never across them.
 - The console consumer prints full payloads. That is fine for synthetic local data, but on a real cluster it exposes customer data to whoever runs it, so access to it is restricted by ACLs.
 
+## Live dashboard
+
+A browser page to watch the Stage 2 behaviour live: set a produce rate, add and remove consumers, and see partitions move, lag grow and drain, and which consumer handles which order.
+
+```
+docker compose up -d
+uv run uvicorn app.dashboard:app --port 8080
+```
+
+Open http://localhost:8080.
+
+![Dashboard with 4 consumers at 10 orders/s: consumer-4 is idle because the topic has 3 partitions, and partition 0 carries most of the lag](docs/dashboard.png)
+
+| Control or panel | What it does |
+|---|---|
+| Rate slider and presets | Publishes 0 to 200 synthetic orders per second, keyed by 20 customer ids (`c-1` to `c-20`) |
+| + Add consumer / remove | Starts or stops one member of group `dashboard-processors` (up to 6) |
+| Consumers | Each member's partitions, the order it is processing now, and its processed count |
+| Partitions | End offset, committed offset and lag per partition, coloured by the owning consumer |
+| Total lag chart | Sum of lag over the last 2 minutes, sampled every second |
+| Recently processed | The last 40 records: consumer, partition, offset, key, order_id, and whether the commit was accepted |
+
+Things to try:
+
+1. **Lag without consumers.** Set 10/s with no consumers. Lag climbs by about 10 per second.
+2. **One consumer is not enough.** Add 1 consumer. It owns P0, P1 and P2 and processes about 5/s (0.2 s each), so lag still grows by about 5 per second.
+3. **Scaling out.** Add 2 more. After the rebalance each owns one partition, processing reaches about 15/s, and lag drains. In a local run, a backlog of 106 dropped to 14 in 12 seconds with 3 consumers.
+4. **The partition limit.** Add a 4th consumer. One of them shows "no partition (idle)": a group cannot use more consumers than the topic has partitions.
+5. **Rebalance during work.** Remove a consumer while load is running. Its partitions move to the others within about a second. Occasionally a record shows "rejected" in the commit column: the partition moved while that record was being processed, so the new owner processes it again (at-least-once).
+6. **Hot partitions.** Kafka's default partitioner maps the 20 customer ids unevenly: P0 gets 9 (45%), P1 gets 8 (40%), P2 gets 3 (15%). At 10/s, P0 receives 4.5 orders/s against a limit of about 5/s for the one consumer that owns it, so P0 carries most of the lag and recovers slowly after each rebalance pause. This is also why 2 consumers do not handle 10/s: one of them owns two partitions and needs 8.5/s. Throughput is limited per partition, not per consumer.
+
+How it works:
+
+- The dashboard server (`app/dashboard.py`, `app/demo.py`) runs the load generator, the consumers and a lag monitor as asyncio tasks in one process. Each consumer is a real `AIOKafkaConsumer` in the group, using the same `create_consumer` and `process_batches` code as `python -m app.consumer`, so rebalances and commits behave the same.
+- The load generator publishes directly with an `AIOKafkaProducer` rather than through `POST /orders`, so the page shows Kafka behaviour, not HTTP latency. Stage 3 measures HTTP latency with Locust.
+- The lag monitor uses the admin client to read the group's committed offsets and a group-less consumer to read end offsets.
+- The page (`app/static/dashboard.html`) is one HTML file with plain JavaScript that polls `GET /api/state` every second.
+- Dashboard consumers use their own group, so they do not take partitions from consumers started in a terminal. To compare, run `KAFKA_GROUP_ID=dashboard-processors uv run python -m app.consumer` in a terminal: it joins the same group and shows up as a lag reduction but not as a card, because the page only lists members it started.
+
+The control endpoints (`PUT /api/load`, `POST` and `DELETE /api/consumers`) have no authentication. Keep the server on 127.0.0.1, which is uvicorn's default.
+
 ## Tests
 
 ```

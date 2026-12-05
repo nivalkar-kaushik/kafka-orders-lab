@@ -13,6 +13,9 @@ class Settings(BaseSettings):
     # Consumers that share a group id split the topic's partitions between them.
     kafka_group_id: str = "order-processors"
     slow_work_seconds: float = 0.2
+    # Consumers started from the dashboard join this group, separate from
+    # KAFKA_GROUP_ID, so they do not take partitions from terminal consumers.
+    dashboard_group_id: str = "dashboard-processors"
 
 
 @cache

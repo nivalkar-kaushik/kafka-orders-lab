@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kafka live dashboard</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #1d2433; --muted: #667085; --line: #e3e6ec;
+    --accent: #2f6fde; --warn: #c2410c; --ok: #15803d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 16px 24px; background: var(--card); border-bottom: 1px solid var(--line);
+           display: flex; gap: 16px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  header .meta { color: var(--muted); }
+  #conn { margin-left: auto; font-weight: 600; }
+  main { padding: 20px 24px; display: grid; gap: 20px; grid-template-columns: 1fr 1fr; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px; }
+  section h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 12px; }
+  .wide { grid-column: 1 / -1; }
+  .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 14px; }
+  .stat b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+  .stat span { color: var(--muted); font-size: 12px; }
+  button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--card); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  input[type=range] { width: 260px; }
+  .presets button { padding: 3px 8px; font-size: 12px; }
+  .partitions { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+  .part { border: 1px solid var(--line); border-radius: 6px; padding: 10px; border-top-width: 4px; }
+  .part .lag { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 6px 0; }
+  .bar div { height: 100%; background: var(--warn); }
+  .small { font-size: 12px; color: var(--muted); }
+  .consumers { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+  .cons { border: 1px solid var(--line); border-radius: 6px; padding: 10px; border-left-width: 5px; }
+  .cons .head { display: flex; justify-content: space-between; align-items: center; }
+  .chip { display: inline-block; padding: 1px 7px; border-radius: 10px; background: var(--bg);
+          border: 1px solid var(--line); font-size: 12px; margin-right: 4px; }
+  .busy { color: var(--ink); }
+  .idle { color: var(--muted); font-style: italic; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  #feed td:first-child { color: var(--muted); }
+  svg { width: 100%; height: 120px; display: block; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kafka live dashboard</h1>
+  <span class="meta">topic <b id="topic">-</b> · group <b id="group">-</b> · slow step <b id="slow">-</b> s</span>
+  <span id="conn">connecting…</span>
+</header>
+<main>
+  <section>
+    <h2>Producer</h2>
+    <div class="row">
+      <input id="rate" type="range" min="0" max="200" step="1" value="0">
+      <b><span id="rateLabel">0</span> orders/s</b>
+    </div>
+    <div class="row presets" style="margin-top:8px">
+      <span class="small">presets:</span>
+      <button data-rate="0">stop</button>
+      <button data-rate="3">3/s</button>
+      <button data-rate="10">10/s</button>
+      <button data-rate="30">30/s</button>
+      <button data-rate="100">100/s</button>
+    </div>
+    <div class="stats">
+      <div class="stat"><b id="produced">0</b><span>produced/s</span></div>
+      <div class="stat"><b id="processed">0</b><span>processed/s</span></div>
+      <div class="stat"><b id="totalLag">0</b><span>total lag</span></div>
+      <div class="stat"><b id="acked">0</b><span>acked total</span></div>
+    </div>
+    <p class="note">One consumer handles about 1 / slow step orders per second. Produce faster than all consumers together and lag grows.</p>
+  </section>
+
+  <section>
+    <h2>Total lag, last 2 minutes</h2>
+    <svg id="chart" viewBox="0 0 600 120" preserveAspectRatio="none"></svg>
+    <div class="row small"><span>max <b id="lagMax">0</b></span><span>now <b id="lagNow">0</b></span></div>
+  </section>
+
+  <section class="wide">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Consumers</h2>
+      <button id="add" class="primary">+ Add consumer</button>
+    </div>
+    <div id="consumers" class="consumers" style="margin-top:12px"></div>
+    <p class="note">Adding or removing a consumer triggers a rebalance: the group's partitions are redistributed among the remaining members. With more consumers than partitions, the extra ones sit idle.</p>
+  </section>
+
+  <section class="wide">
+    <h2>Partitions</h2>
+    <div id="partitions" class="partitions"></div>
+    <p class="note">Lag = end offset (next offset the broker assigns) minus committed offset (next offset the group reads).</p>
+  </section>
+
+  <section class="wide">
+    <h2>Recently processed</h2>
+    <table>
+      <thead><tr><th>time</th><th>consumer</th><th>partition</th><th>offset</th><th>key</th><th>order_id</th><th>commit</th></tr></thead>
+      <tbody id="feed"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const COLORS = ["#2f6fde", "#d9480f", "#2b8a3e", "#9c36b5", "#c2255c", "#0c8599"];
+const colorOf = (memberNo) => COLORS[(memberNo - 1) % COLORS.length];
+const $ = (id) => document.getElementById(id);
+
+// Builds elements with textContent only, so no server value is ever parsed as HTML.
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "style") Object.assign(node.style, v);
+    else if (k === "text") node.textContent = v;
+    else node[k] = v;
+  }
+  for (const child of children) node.append(child);
+  return node;
+}
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method, headers: { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok && res.status !== 204) throw new Error(`${method} ${path}: ${res.status}`);
+  return res.status === 204 ? null : res.json();
+}
+
+let prev = null;   // previous snapshot, for per-second rates
+let rateDirty = false;
+
+function setRate(rate) {
+  $("rate").value = rate;
+  $("rateLabel").textContent = rate;
+  api("PUT", "/api/load", { rate: Number(rate) }).catch(console.error);
+}
+
+$("rate").addEventListener("input", (e) => { rateDirty = true; $("rateLabel").textContent = e.target.value; });
+$("rate").addEventListener("change", (e) => { rateDirty = false; setRate(e.target.value); });
+document.querySelectorAll("[data-rate]").forEach((b) => b.addEventListener("click", () => setRate(b.dataset.rate)));
+$("add").addEventListener("click", () => api("POST", "/api/consumers").then(refresh).catch(console.error));
+
+function renderConsumers(state) {
+  const box = $("consumers");
+  box.replaceChildren();
+  if (state.consumers.length === 0) {
+    box.append(el("p", { className: "idle", text: "No consumers. Orders pile up in the topic as lag. Click “Add consumer”." }));
+  }
+  for (const c of state.consumers) {
+    const remove = el("button", { text: "remove", disabled: c.status !== "running" });
+    remove.addEventListener("click", () => api("DELETE", `/api/consumers/${c.member_no}`).then(refresh).catch(console.error));
+
+    const parts = c.partitions.length
+      ? c.partitions.map((p) => el("span", { className: "chip", text: `P${p}` }))
+      : [el("span", { className: "idle", text: c.status === "running" ? "no partition (idle)" : c.status })];
+
+    const work = c.current
+      ? el("div", { className: "busy" }, [
+          el("b", { text: c.current.order_id }),
+          ` key ${c.current.key} · P${c.current.partition} offset ${c.current.offset}`,
+        ])
+      : el("div", { className: "idle", text: "waiting for records" });
+
+    box.append(el("div", { className: "cons", style: { borderLeftColor: colorOf(c.member_no) } }, [
+      el("div", { className: "head" }, [el("b", { text: c.name }), remove]),
+      el("div", { style: { margin: "6px 0" } }, parts),
+      work,
+      el("div", { className: "small", text: `processed ${c.processed}` + (c.rejected ? ` · commits rejected ${c.rejected}` : "") }),
+    ]));
+  }
+  $("add").disabled = state.consumers.length >= state.limits.max_consumers;
+}
+
+function renderPartitions(state) {
+  const owner = {};
+  for (const c of state.consumers) for (const p of c.partitions) owner[p] = c;
+  const maxLag = Math.max(1, ...state.partitions.map((p) => p.lag));
+  $("partitions").replaceChildren(...state.partitions.map((p) => {
+    const o = owner[p.partition];
+    return el("div", { className: "part", style: { borderTopColor: o ? colorOf(o.member_no) : "var(--line)" } }, [
+      el("div", { className: "row", style: { justifyContent: "space-between" } }, [
+        el("b", { text: `Partition ${p.partition}` }),
+        el("span", { className: "small", text: o ? o.name : "unassigned" }),
+      ]),
+      el("div", { className: "lag", text: `lag ${p.lag}` }),
+      el("div", { className: "bar" }, [el("div", { style: { width: `${(100 * p.lag) / maxLag}%` } })]),
+      el("div", { className: "small", text: `end ${p.end_offset} · committed ${p.committed}` }),
+    ]);
+  }));
+}
+
+function renderChart(history) {
+  const svg = $("chart");
+  const max = Math.max(1, ...history);
+  const n = Math.max(history.length, 2);
+  const pts = history.map((v, i) => `${(600 * i) / (n - 1)},${118 - (110 * v) / max}`).join(" ");
+  svg.innerHTML = "";  // static markup only; values go into attributes below
+  const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  line.setAttribute("points", pts);
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "#c2410c");
+  line.setAttribute("stroke-width", "2");
+  line.setAttribute("vector-effect", "non-scaling-stroke");
+  svg.append(line);
+  $("lagMax").textContent = max === 1 && !history.some((v) => v) ? 0 : max;
+  $("lagNow").textContent = history.length ? history[history.length - 1] : 0;
+}
+
+function renderFeed(state) {
+  $("feed").replaceChildren(...state.feed.map((e) => el("tr", {}, [
+    el("td", { text: e.time }),
+    el("td", {}, [el("span", { style: { color: colorOf(e.member_no), fontWeight: 600 }, text: e.consumer })]),
+    el("td", { text: `P${e.partition}` }),
+    el("td", { text: e.offset }),
+    el("td", { text: e.key }),
+    el("td", { text: e.order_id }),
+    el("td", { text: e.committed ? "ok" : "rejected", style: { color: e.committed ? "var(--ok)" : "var(--warn)" } }),
+  ])));
+}
+
+async function refresh() {
+  let state;
+  try {
+    state = await api("GET", "/api/state");
+  } catch (err) {
+    $("conn").textContent = "dashboard server unreachable";
+    $("conn").style.color = "var(--warn)";
+    return;
+  }
+  $("conn").textContent = "live";
+  $("conn").style.color = "var(--ok)";
+  $("topic").textContent = state.topic;
+  $("group").textContent = state.group_id;
+  $("slow").textContent = state.slow_work_seconds;
+  $("rate").max = state.limits.max_rate;
+  if (!rateDirty) { $("rate").value = state.load.rate; $("rateLabel").textContent = state.load.rate; }
+
+  const now = performance.now();
+  const processedTotal = state.consumers.reduce((s, c) => s + c.processed, 0);
+  if (prev) {
+    const secs = (now - prev.at) / 1000;
+    $("produced").textContent = Math.max(0, Math.round((state.load.acked - prev.acked) / secs));
+    $("processed").textContent = Math.max(0, Math.round((processedTotal - prev.processed) / secs));
+  }
+  prev = { at: now, acked: state.load.acked, processed: processedTotal };
+  $("acked").textContent = state.load.acked;
+  $("totalLag").textContent = state.partitions.reduce((s, p) => s + p.lag, 0);
+
+  renderConsumers(state);
+  renderPartitions(state);
+  renderChart(state.lag_history);
+  renderFeed(state);
+}
+
+refresh();
+setInterval(refresh, 1000);
+</script>
+</body>
+</html>

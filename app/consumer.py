@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import signal
+from typing import Protocol
 
 from aiokafka import AIOKafkaConsumer, ConsumerRecord, TopicPartition
 from aiokafka.errors import CommitFailedError, IllegalStateError
@@ -16,7 +17,17 @@ from app.slow_work import process_order
 log = logging.getLogger("app.consumer")
 
 
-async def handle(consumer: AIOKafkaConsumer, record: ConsumerRecord) -> None:
+class RecordTracker(Protocol):
+    """Receives progress events, for example to show them on the dashboard."""
+
+    def started(self, record: ConsumerRecord, order_id: str) -> None: ...
+
+    def finished(self, record: ConsumerRecord, order_id: str, committed: bool) -> None: ...
+
+
+async def handle(
+    consumer: AIOKafkaConsumer, record: ConsumerRecord, tracker: RecordTracker | None = None
+) -> None:
     key = record.key.decode("utf-8") if record.key is not None else None
     try:
         order = Order.model_validate(json.loads(record.value))
@@ -30,7 +41,10 @@ async def handle(consumer: AIOKafkaConsumer, record: ConsumerRecord) -> None:
             record.offset,
             key,
         )
+        order = None
     else:
+        if tracker is not None:
+            tracker.started(record, order.order_id)
         await process_order(order)
         log.info(
             "processed partition=%d offset=%d key=%s order_id=%s",
@@ -42,9 +56,11 @@ async def handle(consumer: AIOKafkaConsumer, record: ConsumerRecord) -> None:
     # The committed offset is the position of the NEXT record to read, hence +1.
     # Committing only after process_order finishes gives at-least-once delivery:
     # a crash between processing and commit means the record is read again.
+    committed = True
     try:
         await consumer.commit({TopicPartition(record.topic, record.partition): record.offset + 1})
     except (CommitFailedError, IllegalStateError):
+        committed = False
         # A rebalance moved the partition to another member while process_order
         # ran. The commit is rejected, so the new owner starts from the last
         # committed offset and processes this record again (a duplicate, not a loss).
@@ -53,12 +69,15 @@ async def handle(consumer: AIOKafkaConsumer, record: ConsumerRecord) -> None:
             record.partition,
             record.offset,
         )
+    if tracker is not None and order is not None:
+        tracker.finished(record, order.order_id, committed)
 
 
 async def process_batches(
     consumer: AIOKafkaConsumer,
     batches: dict[TopicPartition, list[ConsumerRecord]],
     stop: asyncio.Event,
+    tracker: RecordTracker | None = None,
 ) -> None:
     for tp, records in batches.items():
         # One record at a time: per-partition order is kept, and one
@@ -78,23 +97,28 @@ async def process_batches(
                     record.offset,
                 )
                 break
-            await handle(consumer, record)
+            await handle(consumer, record, tracker)
 
 
-async def consume(stop: asyncio.Event) -> None:
+def create_consumer(group_id: str) -> AIOKafkaConsumer:
     settings = get_settings()
-    consumer = AIOKafkaConsumer(
+    return AIOKafkaConsumer(
         settings.kafka_topic,
         bootstrap_servers=settings.kafka_bootstrap_servers,
         # Members of one group share the partitions; each partition is read by
         # exactly one member. Starting or stopping a member triggers a rebalance.
-        group_id=settings.kafka_group_id,
+        group_id=group_id,
         # Used only when the group has no committed offset for a partition:
         # a brand-new group starts from the oldest retained record.
         auto_offset_reset="earliest",
         # Offsets are committed by hand after the work is done (see handle()).
         enable_auto_commit=False,
     )
+
+
+async def consume(stop: asyncio.Event) -> None:
+    settings = get_settings()
+    consumer = create_consumer(settings.kafka_group_id)
     await consumer.start()
     log.info("consumer started group=%s topic=%s", settings.kafka_group_id, settings.kafka_topic)
     try:
