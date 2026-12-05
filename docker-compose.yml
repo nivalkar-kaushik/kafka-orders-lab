@@ -1,0 +1,56 @@
+# Single-node Kafka in KRaft mode (no ZooKeeper) for local learning only.
+# PLAINTEXT listener with no auth: never expose this setup outside localhost.
+services:
+  kafka:
+    image: apache/kafka:4.3.2
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # One process acts as both broker and KRaft controller.
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      # Clients get this address back in metadata responses and reconnect to it,
+      # so it must be reachable from the host where the API and consumer run.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      # Internal topics (__consumer_offsets, transaction log) default to 3 replicas,
+      # which a single broker cannot satisfy.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Assign partitions to the first consumer immediately instead of waiting 3 s
+      # for more group members to join.
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  # One-shot job: creates the topic with 3 partitions once the broker is healthy,
+  # so a consumer started before the first order has a topic to subscribe to.
+  # It shares the broker's network namespace, so localhost:9092 reaches the broker.
+  kafka-init:
+    image: apache/kafka:4.3.2
+    network_mode: "service:kafka"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint:
+      - /opt/kafka/bin/kafka-topics.sh
+      - --bootstrap-server
+      - localhost:9092
+      - --create
+      - --if-not-exists
+      - --topic
+      - ${KAFKA_TOPIC:-orders}
+      - --partitions
+      - "3"
+      - --replication-factor
+      - "1"
